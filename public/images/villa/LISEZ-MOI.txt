@@ -1,0 +1,17 @@
+DÉPOSEZ VOS PHOTOS DE LA VILLA LAYEL ICI !
+===========================================
+
+Dès que vous copiez vos vraies photos (.jpg, .jpeg, .png, .webp) dans ce dossier :
+  public/images/villa/
+
+Le site les détecte et les affiche AUTOMATIQUEMENT dans la galerie et le bandeau principal !
+
+Astuces de nommage (optionnel, pour les classer automatiquement par catégorie) :
+- hero-*.jpg ou 01-facade.jpg      -> Photo principale (Hero)
+- piscine-*.jpg                     -> Catégorie "Piscine & Jardin"
+- salon-*.jpg / sejour-*.jpg        -> Catégorie "Intérieur & Salon"
+- chambre-*.jpg / suite-*.jpg       -> Catégorie "Les 3 Chambres"
+- cuisine-*.jpg / terrasse-*.jpg    -> Catégorie "Terrasse & Cuisine"
+
+Tant que ce dossier ne contient pas encore vos photos, le site utilise
+automatiquement les visuels d'aperçu placés dans public/images/demo/.

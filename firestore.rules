@@ -1,0 +1,425 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Villa Layel - Djerba
+// ===============================================================
+//
+// This security rules file assumes the following Firestore structure:
+//
+// 1. Collection: blockedDates
+//    Document ID: {dateKey} (string, strict YYYY-MM-DD format)
+//    Access: Public read (for dynamic availability calendar); verified owner write/delete.
+//    NOTE: Never store guest PII (names, emails, phones) in `note` since this collection is public.
+//    Fields:
+//      - date: string (required, immutable, matches YYYY-MM-DD, equals {dateKey})
+//      - source: string (required, enum: 'owner' | 'booking' | 'google_calendar')
+//      - note: string | null (optional, 0..200 chars)
+//      - bookingId: string | null (optional, 0..100 chars)
+//      - updatedAt: timestamp (required, within +/-10m of request.time)
+//
+// 2. Collection: bookings
+//    Document ID: {bookingId} (auto-ID or custom ID, 1..100 chars)
+//    Access: Public create (reservation request); verified owner read/update/delete only.
+//    PII Protection: Contains guest PII (name, email, phone, message); NEVER publicly readable.
+//    Fields (Visitor Create):
+//      - guestName: string (required, 2..100 chars)
+//      - guestEmail: string (required, 5..120 chars, valid email format)
+//      - guestPhone: string (required, 6..30 chars)
+//      - checkIn: string (required, YYYY-MM-DD)
+//      - checkOut: string (required, YYYY-MM-DD, strictly > checkIn)
+//      - guests: int (required, 1..6)
+//      - nights: int (required, 1..90)
+//      - estimatedTotalEur: number (required, 0..50000)
+//      - message: string | null (optional, 0..1000 chars)
+//      - status: string (required, must be 'pending' on create;
+//                        enum on owner update: 'pending' | 'confirmed' | 'declined' | 'cancelled')
+//      - paymentMethod: string (required, immutable, must be 'on_site')
+//      - language: string (required, 2..5 chars, e.g. 'fr', 'en', 'de', 'it', 'ar')
+//      - createdAt: timestamp (required, immutable, within +/-10m of request.time on create)
+//    Additional Fields (Owner Update Only):
+//      - ownerNote: string | null (optional, 0..1000 chars)
+//      - updatedAt: timestamp | null (optional, within +/-10m of request.time)
+//      - updatedBy: string | null (optional, 0..120 chars)
+//      - googleCalendarEventId: string | null (optional, 0..200 chars)
+//
+// 3. Collection: settings
+//    Document ID: 'pricing' | 'villa'
+//    Access: Public read (for storefront rates & villa details); verified owner write/delete.
+//    NOTE: Store only public villa/pricing metadata here; never store API secrets or guest PII.
+//    Fields ('pricing'):
+//      - baseNightlyRateEur, nightlyRateEur, lowSeasonEur, midSeasonEur,
+//        highSeasonEur, peakSeasonEur, weekendRateEur: number (optional, 0..10000)
+//      - cleaningFeeEur: number (optional, 0..2000)
+//      - securityDepositEur: number (optional, 0..10000)
+//      - weeklyDiscountPercent: number (optional, 0..50)
+//      - monthlyDiscountPercent: number (optional, 0..60)
+//      - minNights: int (optional, 1..30)
+//      - maxNights: int (optional, 1..90)
+//      - maxGuests: int (optional, 1..12)
+//      - currency: string (optional, 3..5 chars)
+//      - paymentPolicy: string (optional, 0..500 chars)
+//      - cancellationPolicy: string (optional, 0..1000 chars)
+//      - updatedAt: timestamp (optional, recent)
+//      - updatedBy: string (optional, 0..120 chars)
+//    Fields ('villa'):
+//      - name: string (optional, 1..120 chars)
+//      - tagline: string (optional, 0..200 chars)
+//      - description: string (optional, 0..2000 chars)
+//      - location: string (optional, 0..200 chars)
+//      - checkInTime, checkOutTime: string (optional, 0..20 chars)
+//      - bedrooms, bathrooms: int (optional, 1..20)
+//      - maxGuests: int (optional, 1..12)
+//      - surfaceM2: number (optional, 1..10000)
+//      - poolDimensions: string (optional, 0..80 chars)
+//      - whatsapp, phone: string (optional, 0..30 chars)
+//      - contactEmail: string (optional, 5..120 chars, valid email)
+//      - googleCalendarId: string (optional, 0..150 chars)
+//      - googleCalendarSyncEnabled, bookingEnabled: bool (optional)
+//      - youtubeVideoId: string (optional, 0..50 chars)
+//      - maintenanceNotice: string (optional, 0..500 chars)
+//      - updatedAt: timestamp (optional, recent)
+//      - updatedBy: string (optional, 0..120 chars)
+//
+// 4. Collection: owners
+//    Document ID: {ownerEmail} (lowercase verified email address)
+//    Access: Get-only for the matching verified authenticated user; NEVER client-writable.
+//    Managed exclusively via Firebase Console or Firebase Admin SDK.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Core Auth & Ownership Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    // Verified authenticated user with a non-empty verified email
+    function isVerifiedUser() {
+      return isAuthenticated() &&
+             'email' in request.auth.token &&
+             request.auth.token.email is string &&
+             request.auth.token.email.size() > 0 &&
+             'email_verified' in request.auth.token &&
+             request.auth.token.email_verified == true;
+    }
+
+    function hasOwnerDoc(emailLower) {
+      return exists(/databases/$(database)/documents/owners/$(emailLower));
+    }
+
+    // Owner/Admin authorization:
+    // Requires verified email AND either custom claim `owner == true`
+    // OR membership document at /owners/{lowercaseEmail}.
+    function isVillaOwner() {
+      return isVerifiedUser() && (
+        ('owner' in request.auth.token && request.auth.token.owner == true) ||
+        hasOwnerDoc(request.auth.token.email.lower())
+      );
+    }
+
+    // ===============================================================
+    // Schema & Field Validation Helper Functions
+    // ===============================================================
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidOptionalNumber(data, field, minVal, maxVal) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidOptionalInt(data, field, minVal, maxVal) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidOptionalBool(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             data[field] is bool;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 5 &&
+             email.size() <= 120 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Strict YYYY-MM-DD format validator (validates format & month/day ranges).
+    function isValidYmdDate(dateStr) {
+      return dateStr is string &&
+             dateStr.size() == 10 &&
+             dateStr.matches("^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$");
+    }
+
+    // Allows serverTimestamp() (== request.time) and client timestamps within +/- 10m
+    // while blocking timestamp spoofing (far past / far future).
+    function isRecentTimestamp(ts) {
+      return ts is timestamp &&
+             ts > request.time - duration.value(10, 'm') &&
+             ts < request.time + duration.value(10, 'm');
+    }
+
+    function isValidOptionalTimestamp(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             isRecentTimestamp(data[field]);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update rules)
+    // ===============================================================
+
+    // --- 1. blockedDates/{dateKey} ---
+    function isValidBlockedDate(dateKey, data) {
+      let allowedFields = ['date', 'source', 'note', 'bookingId', 'updatedAt'];
+      let requiredFields = ['date', 'source', 'updatedAt'];
+
+      return isValidYmdDate(dateKey) &&
+             hasOnlyAllowedFields(data, allowedFields) &&
+             hasRequiredFields(data, requiredFields) &&
+             isValidYmdDate(data.date) &&
+             data.date == dateKey &&
+             data.source is string &&
+             data.source in ['owner', 'booking', 'google_calendar'] &&
+             isValidOptionalString(data, 'note', 0, 200) &&
+             isValidOptionalString(data, 'bookingId', 0, 100) &&
+             isRecentTimestamp(data.updatedAt);
+    }
+
+    // --- 2. bookings/{bookingId} ---
+    function isValidBookingCore(data) {
+      let requiredFields = [
+        'guestName', 'guestEmail', 'guestPhone',
+        'checkIn', 'checkOut', 'guests', 'nights',
+        'estimatedTotalEur', 'status', 'paymentMethod',
+        'language', 'createdAt'
+      ];
+
+      return hasRequiredFields(data, requiredFields) &&
+             isValidString(data.guestName, 2, 100) &&
+             isValidEmail(data.guestEmail) &&
+             isValidString(data.guestPhone, 6, 30) &&
+             isValidYmdDate(data.checkIn) &&
+             isValidYmdDate(data.checkOut) &&
+             data.checkOut > data.checkIn &&
+             data.guests is int && data.guests >= 1 && data.guests <= 6 &&
+             data.nights is int && data.nights >= 1 && data.nights <= 90 &&
+             data.estimatedTotalEur is number &&
+             data.estimatedTotalEur >= 0 && data.estimatedTotalEur <= 50000 &&
+             isValidOptionalString(data, 'message', 0, 1000) &&
+             data.paymentMethod is string && data.paymentMethod == 'on_site' &&
+             isValidString(data.language, 2, 5) &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidBookingCreate(bookingId, data) {
+      let createAllowedFields = [
+        'guestName', 'guestEmail', 'guestPhone',
+        'checkIn', 'checkOut', 'guests', 'nights',
+        'estimatedTotalEur', 'message', 'status',
+        'paymentMethod', 'language', 'createdAt'
+      ];
+
+      return bookingId.size() >= 1 && bookingId.size() <= 100 &&
+             hasOnlyAllowedFields(data, createAllowedFields) &&
+             isValidBookingCore(data) &&
+             data.status is string && data.status == 'pending' &&
+             isRecentTimestamp(data.createdAt);
+    }
+
+    function isValidBookingStatusTransition(prevStatus, nextStatus) {
+      return nextStatus in ['pending', 'confirmed', 'declined', 'cancelled'] && (
+        prevStatus == nextStatus ||
+        (prevStatus == 'pending' && nextStatus in ['confirmed', 'declined', 'cancelled']) ||
+        (prevStatus == 'confirmed' && nextStatus in ['cancelled', 'declined']) ||
+        (prevStatus in ['declined', 'cancelled'] && nextStatus in ['pending', 'confirmed'])
+      );
+    }
+
+    function isValidBookingUpdate(data, existing) {
+      let updateAllowedFields = [
+        'guestName', 'guestEmail', 'guestPhone',
+        'checkIn', 'checkOut', 'guests', 'nights',
+        'estimatedTotalEur', 'message', 'status',
+        'paymentMethod', 'language', 'createdAt',
+        'ownerNote', 'updatedAt', 'updatedBy', 'googleCalendarEventId'
+      ];
+
+      return hasOnlyAllowedFields(data, updateAllowedFields) &&
+             isValidBookingCore(data) &&
+             data.status is string &&
+             isValidBookingStatusTransition(existing.status, data.status) &&
+             areImmutableFieldsUnchanged(['createdAt', 'paymentMethod']) &&
+             isValidOptionalString(data, 'ownerNote', 0, 1000) &&
+             isValidOptionalString(data, 'updatedBy', 0, 120) &&
+             isValidOptionalString(data, 'googleCalendarEventId', 0, 200) &&
+             isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    // --- 3. settings/{docId} ---
+    function isValidPricingSettings(data) {
+      let allowedFields = [
+        'baseNightlyRateEur', 'nightlyRateEur',
+        'lowSeasonEur', 'midSeasonEur', 'highSeasonEur', 'peakSeasonEur',
+        'weekendRateEur', 'cleaningFeeEur', 'securityDepositEur',
+        'weeklyDiscountPercent', 'monthlyDiscountPercent',
+        'minNights', 'maxNights', 'maxGuests',
+        'currency', 'paymentPolicy', 'cancellationPolicy',
+        'updatedAt', 'updatedBy'
+      ];
+
+      return data.keys().size() >= 1 &&
+             hasOnlyAllowedFields(data, allowedFields) &&
+             isValidOptionalNumber(data, 'baseNightlyRateEur', 0, 10000) &&
+             isValidOptionalNumber(data, 'nightlyRateEur', 0, 10000) &&
+             isValidOptionalNumber(data, 'lowSeasonEur', 0, 10000) &&
+             isValidOptionalNumber(data, 'midSeasonEur', 0, 10000) &&
+             isValidOptionalNumber(data, 'highSeasonEur', 0, 10000) &&
+             isValidOptionalNumber(data, 'peakSeasonEur', 0, 10000) &&
+             isValidOptionalNumber(data, 'weekendRateEur', 0, 10000) &&
+             isValidOptionalNumber(data, 'cleaningFeeEur', 0, 2000) &&
+             isValidOptionalNumber(data, 'securityDepositEur', 0, 10000) &&
+             isValidOptionalNumber(data, 'weeklyDiscountPercent', 0, 50) &&
+             isValidOptionalNumber(data, 'monthlyDiscountPercent', 0, 60) &&
+             isValidOptionalInt(data, 'minNights', 1, 30) &&
+             isValidOptionalInt(data, 'maxNights', 1, 90) &&
+             isValidOptionalInt(data, 'maxGuests', 1, 12) &&
+             isValidOptionalString(data, 'currency', 3, 5) &&
+             isValidOptionalString(data, 'paymentPolicy', 0, 500) &&
+             isValidOptionalString(data, 'cancellationPolicy', 0, 1000) &&
+             isValidOptionalTimestamp(data, 'updatedAt') &&
+             isValidOptionalString(data, 'updatedBy', 0, 120);
+    }
+
+    function isValidVillaSettings(data) {
+      let allowedFields = [
+        'name', 'tagline', 'description', 'location',
+        'checkInTime', 'checkOutTime',
+        'bedrooms', 'bathrooms', 'maxGuests', 'surfaceM2', 'poolDimensions',
+        'whatsapp', 'phone', 'contactEmail',
+        'googleCalendarId', 'googleCalendarSyncEnabled',
+        'youtubeVideoId', 'bookingEnabled', 'maintenanceNotice',
+        'updatedAt', 'updatedBy'
+      ];
+
+      return data.keys().size() >= 1 &&
+             hasOnlyAllowedFields(data, allowedFields) &&
+             isValidOptionalString(data, 'name', 1, 120) &&
+             isValidOptionalString(data, 'tagline', 0, 200) &&
+             isValidOptionalString(data, 'description', 0, 2000) &&
+             isValidOptionalString(data, 'location', 0, 200) &&
+             isValidOptionalString(data, 'checkInTime', 0, 20) &&
+             isValidOptionalString(data, 'checkOutTime', 0, 20) &&
+             isValidOptionalInt(data, 'bedrooms', 1, 20) &&
+             isValidOptionalInt(data, 'bathrooms', 1, 20) &&
+             isValidOptionalInt(data, 'maxGuests', 1, 12) &&
+             isValidOptionalNumber(data, 'surfaceM2', 1, 10000) &&
+             isValidOptionalString(data, 'poolDimensions', 0, 80) &&
+             isValidOptionalString(data, 'whatsapp', 0, 30) &&
+             isValidOptionalString(data, 'phone', 0, 30) &&
+             (!('contactEmail' in data) || data.contactEmail == null || isValidEmail(data.contactEmail)) &&
+             isValidOptionalString(data, 'googleCalendarId', 0, 150) &&
+             isValidOptionalBool(data, 'googleCalendarSyncEnabled') &&
+             isValidOptionalString(data, 'youtubeVideoId', 0, 50) &&
+             isValidOptionalBool(data, 'bookingEnabled') &&
+             isValidOptionalString(data, 'maintenanceNotice', 0, 500) &&
+             isValidOptionalTimestamp(data, 'updatedAt') &&
+             isValidOptionalString(data, 'updatedBy', 0, 120);
+    }
+
+    function isValidSettingsDoc(docId, data) {
+      return (docId == 'pricing' && isValidPricingSettings(data)) ||
+             (docId == 'villa' && isValidVillaSettings(data));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Blocked / unavailable dates for the public availability calendar
+    match /blockedDates/{dateKey} {
+      allow read: if true;
+      allow create: if isVillaOwner() &&
+                       isValidBlockedDate(dateKey, request.resource.data);
+      allow update: if isVillaOwner() &&
+                       isValidBlockedDate(dateKey, request.resource.data) &&
+                       areImmutableFieldsUnchanged(['date']);
+      allow delete: if isVillaOwner();
+    }
+
+    // 2. Guest reservation requests (contains PII — strictly owner-only read/update/delete)
+    match /bookings/{bookingId} {
+      allow read: if isVillaOwner();
+      allow create: if isValidBookingCreate(bookingId, request.resource.data);
+      allow update: if isVillaOwner() &&
+                       isValidBookingUpdate(request.resource.data, resource.data);
+      allow delete: if isVillaOwner();
+    }
+
+    // 3. Public villa configuration & seasonal pricing
+    match /settings/{docId} {
+      allow read: if true;
+      allow create: if isVillaOwner() &&
+                       isValidSettingsDoc(docId, request.resource.data);
+      allow update: if isVillaOwner() &&
+                       isValidSettingsDoc(docId, request.resource.data);
+      allow delete: if isVillaOwner() && docId in ['pricing', 'villa'];
+    }
+
+    // 4. Owner membership registry (read-only for matching verified user; never client-writable)
+    match /owners/{ownerEmail} {
+      allow get: if isVerifiedUser() &&
+                    ownerEmail.lower() == request.auth.token.email.lower();
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // 5. Default Deny — block all other collections and subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

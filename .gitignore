@@ -1,0 +1,11 @@
+node_modules/
+.next/
+out/
+.env.local
+.env*.local
+data/local-store.json
+PHOTO VILLA LAYEL/
+public/images/demo/
+.DS_Store
+*.log
+*.tsbuildinfo
