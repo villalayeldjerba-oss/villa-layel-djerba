@@ -24,8 +24,7 @@
 var CALENDAR_ID = "primary";
 
 // Email qui recevra les notifications Gmail à chaque nouvelle demande de réservation
-// Laissez vide "" pour utiliser automatiquement l'adresse Gmail du propriétaire du Sheet
-var OWNER_NOTIFICATION_EMAIL = "";
+var OWNER_NOTIFICATION_EMAIL = "villa.layel.djerba@gmail.com";
 
 // Secret partagé optionnel (si vous renseignez GOOGLE_APPS_SCRIPT_SECRET dans .env.local)
 var SHARED_SECRET = "";
@@ -250,7 +249,7 @@ function doPost(e) {
       ],
     ]);
 
-    // Envoi de l'alerte Gmail au propriétaire
+    // Envoi de l'alerte Gmail au propriétaire (texte + version HTML soignée)
     var recipient = OWNER_NOTIFICATION_EMAIL || Session.getActiveUser().getEmail();
     if (recipient) {
       var subject = "🌴 Nouvelle demande Villa Layel : " + b.guestName + " (" + b.checkIn + " → " + b.checkOut + ")";
@@ -265,13 +264,37 @@ function doPost(e) {
         "• Estimation à régler sur place : " + b.estimatedTotalEur + " €\n" +
         "• Message : " + (b.message || "(aucun)") + "\n\n" +
         "👉 Répondre en 1 clic sur WhatsApp :\n" + waUrl + "\n\n" +
-        "👉 Ouvrir votre Google Sheets pour passer le statut sur 'Confirmée' (et bloquer automatiquement votre Google Agenda) :\n" +
+        "👉 Ouvrir votre Google Sheets pour confirmer (bloque automatiquement votre Google Agenda) :\n" +
         ss.getUrl();
+
+      var htmlBody =
+        '<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;background:#FAF7F2;border:1px solid #E5DAC5;border-radius:16px;overflow:hidden;">' +
+        '<div style="background:#0E4D5C;color:#FFFFFF;padding:24px 28px;">' +
+        '<div style="font-size:12px;letter-spacing:2px;text-transform:uppercase;color:#F2C98A;">Villa Layel • Chebabia, Djerba</div>' +
+        '<h2 style="margin:6px 0 0;font-size:22px;">Nouvelle demande de réservation</h2>' +
+        '</div>' +
+        '<div style="padding:24px 28px;color:#1A1917;font-size:14px;line-height:1.6;">' +
+        '<p style="margin-top:0;"><strong>Référence :</strong> ' + b.id + '</p>' +
+        '<table style="width:100%;border-collapse:collapse;background:#FFFFFF;border-radius:12px;overflow:hidden;border:1px solid #EAE1D0;">' +
+        '<tr><td style="padding:10px 14px;color:#7D7467;">Voyageur</td><td style="padding:10px 14px;font-weight:bold;">' + b.guestName + '</td></tr>' +
+        '<tr style="background:#FAF7F2;"><td style="padding:10px 14px;color:#7D7467;">Séjour</td><td style="padding:10px 14px;font-weight:bold;color:#0E4D5C;">Du ' + b.checkIn + ' au ' + b.checkOut + ' (' + b.nights + ' nuits)</td></tr>' +
+        '<tr><td style="padding:10px 14px;color:#7D7467;">Voyageurs</td><td style="padding:10px 14px;">' + b.guests + ' personne(s)</td></tr>' +
+        '<tr style="background:#FAF7F2;"><td style="padding:10px 14px;color:#7D7467;">Règlement sur place</td><td style="padding:10px 14px;font-weight:bold;color:#C46D46;">' + b.estimatedTotalEur + ' €</td></tr>' +
+        '<tr><td style="padding:10px 14px;color:#7D7467;">Téléphone</td><td style="padding:10px 14px;">' + b.guestPhone + '</td></tr>' +
+        '<tr style="background:#FAF7F2;"><td style="padding:10px 14px;color:#7D7467;">Email</td><td style="padding:10px 14px;">' + b.guestEmail + '</td></tr>' +
+        '<tr><td style="padding:10px 14px;color:#7D7467;">Message</td><td style="padding:10px 14px;font-style:italic;">' + (b.message || "(aucun)") + '</td></tr>' +
+        '</table>' +
+        '<div style="margin-top:22px;text-align:center;">' +
+        '<a href="' + waUrl + '" style="display:inline-block;background:#25D366;color:#FFFFFF;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:999px;margin:4px;">Répondre sur WhatsApp</a>' +
+        '<a href="' + ss.getUrl() + '" style="display:inline-block;background:#0E4D5C;color:#FFFFFF;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:999px;margin:4px;">Confirmer dans Google Sheets</a>' +
+        '</div>' +
+        '</div></div>';
 
       MailApp.sendEmail({
         to: recipient,
         subject: subject,
         body: body,
+        htmlBody: htmlBody,
         replyTo: b.guestEmail,
       });
     }
