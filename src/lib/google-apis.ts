@@ -86,7 +86,7 @@ export async function fetchNearbyPlaces(category?: string): Promise<{
           "places.id,places.displayName,places.formattedAddress,places.location,places.rating,places.userRatingCount,places.googleMapsUri,places.currentOpeningHours.openNow,places.primaryType",
       },
       body: JSON.stringify({
-        includedTypes,
+        includedPrimaryTypes: includedTypes,
         maxResultCount: 8,
         languageCode: "fr",
         locationRestriction: {

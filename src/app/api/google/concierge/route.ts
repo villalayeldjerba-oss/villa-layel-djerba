@@ -72,13 +72,24 @@ export async function POST(req: NextRequest) {
 
     const prompt = `${SYSTEM_PROMPT}\n\nLangue préférée de l'interface: ${locale}.\nAdresse exacte: ${VILLA_CONFIG.location.fullLabel}.\n\n${contextHistory ? `Historique récent:\n${contextHistory}\n\n` : ""}Voyageur: ${message}\nConcierge:`;
 
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: prompt,
-    });
+    const modelsToTry = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"];
+    let replyText = "";
+    for (const model of modelsToTry) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: prompt,
+        });
+        if (response.text?.trim()) {
+          replyText = response.text.trim();
+          break;
+        }
+      } catch (modelErr) {
+        console.warn(`[Concierge] Model ${model} failed:`, modelErr instanceof Error ? modelErr.message : modelErr);
+      }
+    }
 
-    const replyText = response.text?.trim() || buildSmartDemoReply(message, locale);
-    return NextResponse.json({ reply: replyText });
+    return NextResponse.json({ reply: replyText || buildSmartDemoReply(message, locale) });
   } catch (err) {
     console.error("[Concierge]", err);
     return NextResponse.json({
